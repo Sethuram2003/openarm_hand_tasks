@@ -1,185 +1,118 @@
 # Copyright (c) 2022-2026, The Isaac Lab Project Developers.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""SO-ARM101 robot configuration: the OFFICIAL Isaac Lab asset, set up as NVIDIA's SO-101 tutorial does.
+"""OpenArm bimanual with two Wuji Hand 2.2 glove hands: one fixed-base articulation (123 bodies, 54 joints).
 
-Source of every setting (nothing here is invented):
-  * asset: isaaclab_assets.robots.so101.SO101_CFG (Isaac Lab 3.0.0), i.e. the USD
-    {ISAAC_NUCLEUS_DIR}/Robots_Multiphysics/RobotStudio/so101_new_calib_SysID/so101_new_calib.usda,
-    PhysX variant. Its jaws have hand-built box/cylinder colliders that follow the fingers.
-    (The previous local USD, so101_new_calib_camera, gave each jaw ONE convex hull of its whole
-    mesh; that hull fills the inside of the gripper, so the 6.8 cm apple touched invisible surfaces
-    1-2 cm from the visible fingers and "stuck" to them.)
-  * spawn / material / colliders / actuators: github.com/isaac-sim/IsaacLabTutorial,
-    tasks/place_vial/config/so101/env_cfg.py, PhysX preset:
-      - the workshop contact material bound to every robot collider (friction 0.7, "max" combine,
-        compliant contact: "rigid PhysX contacts let the vial slip out of the jaws during the lift");
-      - only the fixed-jaw (gripper) and moving-jaw colliders are kept;
-      - USD-authored (SysID) drive gains, plus the SysID armature / friction / viscous damping
-        scaled for PhysX, and the softer PhysX gripper drive;
-      - soft joint limits at 98 %.
-  Not copied: the tutorial's per-robot calibration of its own workshop follower (elbow inclinometer
-  frame shift, 1449-tick gripper span, joint response fits), camera clipping and paint colour.
+Asset: assets/data/robot/openarm_w_hand/openarm_hand.usda, the robot-only file made from the saved Isaac Sim
+stage World1.usd (same folder); its parts load from ./SubUSDs.
+
+Where every value comes from (nothing tuned here):
+  * arm, openarm_{left,right}_joint1-7: isaaclab_assets.robots.openarm.OPENARM_BI_CFG (Isaac Lab 3.0.0):
+    spawn rigid/articulation properties, effort and velocity limits, stiffness 80, damping 4.
+  * hands, r_* / l_* (20 joints each): wuji-technology/wuji-isaaclab, hand2_constants.HAND2_DRIVE:
+    per-joint stiffness, damping, effort limit and armature, velocity limit 100 rad/s, no friction.
+    Wuji publishes these for the right hand; the left hand uses the same value for the same joint.
+  * start pose: forearms level and pointing forward (joint4 = 90 deg), palms turned to face each other
+    (joint5 = -/+1.5 rad, just inside the +/-90 deg limit), thumbs up, all finger joints 0 (open hands).
+    From the asset's joint frames: the hand mounts sit 0.27 m in front of the robot origin, 0.48 m above it
+    and 0.31 m apart.
 """
 
 import math
 
-from isaaclab_assets.robots import so101
+from isaaclab_newton.sim.schemas import NewtonArticulationCfg
+from isaaclab_physx.sim.schemas import PhysxArticulationCfg, PhysxRigidBodyCfg
 
 import isaaclab.sim as sim_utils
-from isaaclab.sim.utils import clone
-from isaaclab.utils import configclass
-from isaaclab_physx.sim.spawners.materials import PhysxRigidBodyMaterialCfg
+from isaaclab.actuators import ImplicitActuatorCfg
+from isaaclab.assets.articulation import ArticulationCfg
 
-ARM_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
+from openarm_hand_tasks.assets import OPENARM_HAND_USD
 
-# ---------------------------------------------------------------------------
-# Contact material (tutorial: WORKSHOP_CONTACT_MATERIAL)
-# ---------------------------------------------------------------------------
-WORKSHOP_CONTACT_MATERIAL = PhysxRigidBodyMaterialCfg(
-    static_friction=0.7,
-    dynamic_friction=0.7,
-    restitution=0.0,
-    friction_combine_mode="max",
-    compliant_contact_stiffness=1.57e5,
-    compliant_contact_damping=1.12e3,
-    compliant_contact_acceleration_spring=True,
-)
+ARM_JOINTS = ["openarm_left_joint[1-7]", "openarm_right_joint[1-7]"]
 
-# ---------------------------------------------------------------------------
-# System-identified joint dynamics and their PhysX scaling (tutorial values)
-# ---------------------------------------------------------------------------
-SYS_ID_ARMATURE = {
-    "shoulder_pan": 0.06762,
-    "shoulder_lift": 0.027645,
-    "elbow_flex": 0.03772,
-    "wrist_flex": 0.050714,
-    "wrist_roll": 0.054898,
-    "gripper": 0.077625,
+# Wuji Hand 2, wuji-isaaclab hand2_constants.HAND2_DRIVE, keyed by the USD joint name without its r_/l_ prefix:
+# (stiffness N·m/rad, damping N·m·s/rad, effort limit N·m, armature kg·m²)
+WUJI_HAND2_DRIVE: dict[str, tuple[float, float, float, float]] = {
+    "thumb_cmc_flex": (1.354985, 0.04769, 1.02, 0.0005),
+    "thumb_cmc_abd": (2.198821, 0.062838, 0.83, 0.0005),
+    "thumb_mcp": (0.886467, 0.027982, 0.35, 0.0002),
+    "thumb_ip": (0.654026, 0.020457, 0.21, 0.0002),
+    "index_finger_mcp_flex": (1.345207, 0.047402, 1.05, 0.0005),
+    "index_finger_mcp_abd": (0.88946, 0.027239, 0.38, 0.0002),
+    "index_finger_pip": (0.779361, 0.024489, 0.31, 0.0002),
+    "index_finger_dip": (0.656424, 0.020508, 0.30, 0.0002),
+    "middle_finger_mcp_flex": (1.299313, 0.045699, 1.06, 0.0005),
+    "middle_finger_mcp_abd": (0.942641, 0.027846, 0.39, 0.0002),
+    "middle_finger_pip": (0.73725, 0.023408, 0.32, 0.0002),
+    "middle_finger_dip": (0.710314, 0.022366, 0.29, 0.0002),
+    "ring_finger_mcp_flex": (1.276892, 0.046209, 1.02, 0.0005),
+    "ring_finger_mcp_abd": (1.013334, 0.028704, 0.41, 0.0002),
+    "ring_finger_pip": (0.859159, 0.027436, 0.28, 0.0002),
+    "ring_finger_dip": (0.648064, 0.020448, 0.30, 0.0002),
+    "pinky_mcp_flex": (1.102915, 0.043816, 0.87, 0.0005),
+    "pinky_mcp_abd": (0.910201, 0.026593, 0.36, 0.0002),
+    "pinky_pip": (0.861968, 0.027476, 0.28, 0.0002),
+    "pinky_dip": (0.656704, 0.020611, 0.30, 0.0002),
 }
-SYS_ID_JOINT_DAMPING = {  # N m s / rad
-    "shoulder_pan": math.degrees(0.0277631095),
-    "shoulder_lift": math.degrees(0.00979871475),
-    "elbow_flex": math.degrees(0.0139039735),
-    "wrist_flex": math.degrees(0.0187076781),
-    "wrist_roll": math.degrees(0.028582751),
-    "gripper": math.degrees(0.0167301153),
-}
-SYS_ID_JOINT_FRICTION = {
-    "shoulder_pan": 0.347432,
-    "shoulder_lift": 0.344793,
-    "elbow_flex": 0.41119,
-    "wrist_flex": 0.248233,
-    "wrist_roll": 0.221761,
-    "gripper": 0.083458,
-}
-PHYSX_JOINT_FRICTION_SCALE = {
-    "shoulder_pan": 1.5,
-    "shoulder_lift": 1.5,
-    "elbow_flex": 1.0,
-    "wrist_flex": 1.0,
-    "wrist_roll": 1.5,
-    "gripper": 2.0,
-}
-PHYSX_JOINT_VISCOUS_SCALE = {
-    "shoulder_pan": 2.0,
-    "shoulder_lift": 3.0,
-    "elbow_flex": 1.5,
-    "wrist_flex": 3.0,
-    "wrist_roll": 2.0,
-    "gripper": 2.0,
-}
-PHYSX_JOINT_FRICTION = {n: v * PHYSX_JOINT_FRICTION_SCALE[n] for n, v in SYS_ID_JOINT_FRICTION.items()}
-PHYSX_JOINT_DAMPING = {n: v * PHYSX_JOINT_VISCOUS_SCALE[n] for n, v in SYS_ID_JOINT_DAMPING.items()}
-PHYSX_GRIPPER_STIFFNESS = 68.2508 * 0.6
-"""A softer gripper drive on PhysX reproduces Newton's stall angle (tutorial)."""
+WUJI_HAND2_VELOCITY_LIMIT = 100.0
+"""rad/s. Wuji: "Not a hardware limit: it only has to stay above anything the fingers ever reach." """
+
+HAND_JOINTS = [f"{side}_{name}" for side in ("r", "l") for name in WUJI_HAND2_DRIVE]
 
 
-def _subset(values: dict[str, float], names: list[str]) -> dict[str, float]:
-    return {name: values[name] for name in names}
+def _hand_field(index: int) -> dict[str, float]:
+    """One column of WUJI_HAND2_DRIVE for both hands, keyed by full joint name."""
+    return {f"{side}_{name}": values[index] for side in ("r", "l") for name, values in WUJI_HAND2_DRIVE.items()}
 
 
-# ---------------------------------------------------------------------------
-# Spawn (tutorial: _spawn_so101, without the per-robot calibration)
-# ---------------------------------------------------------------------------
-def _remove_non_gripper_colliders(robot_prim) -> None:
-    """Keep fixed jaw, moving jaw and camera-mount contacts; retain all link dynamics/visuals (tutorial)."""
-    from pxr import Usd, UsdPhysics
-
-    root = robot_prim.GetPath()
-    for prim in Usd.PrimRange(robot_prim):
-        if not prim.HasAPI(UsdPhysics.CollisionAPI):
-            continue
-        link = prim.GetPath().MakeRelativePath(root).pathString.split("/", 1)[0]
-        if link not in ("gripper", "moving_jaw_so101_v1"):
-            prim.RemoveAPI(UsdPhysics.CollisionAPI)
-            prim.RemoveAPI(UsdPhysics.MeshCollisionAPI)
-            prim.RemoveProperty("physics:collisionEnabled")
-            prim.RemoveProperty("physics:approximation")
-
-
-@clone
-def _spawn_so101(
-    prim_path: str,
-    cfg: "SO101SpawnCfg",
-    translation: tuple[float, float, float] | None = None,
-    orientation: tuple[float, float, float, float] | None = None,
-    **kwargs,
-):
-    """Spawn the official SO-101, bind the workshop contact material, keep only the gripper colliders."""
-    # simulator imports stay inside: the config is imported before Isaac Sim starts
-    from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
-    from isaaclab.sim.spawners.materials.physics_materials import spawn_physics_material
-    from isaaclab.sim.utils import bind_physics_material
-
-    prim = spawn_from_usd(prim_path, cfg, translation=translation, orientation=orientation, **kwargs)
-    stage = prim.GetStage()
-    material_path = f"{prim_path}/workshopContactMaterial"
-    spawn_physics_material(material_path, WORKSHOP_CONTACT_MATERIAL, stage=stage)
-    bind_physics_material(prim_path, material_path, stage=stage)
-    _remove_non_gripper_colliders(prim)
-    print(f"[SO101] official asset at {prim.GetPath()}: workshop contact material, gripper-only colliders")
-    return prim
-
-
-@configclass
-class SO101SpawnCfg(sim_utils.UsdFileCfg):
-    """UsdFileCfg subclass so `func` lives on the class, not as a kwarg."""
-
-    func = _spawn_so101
-
-
-# ---------------------------------------------------------------------------
-# Robot articulation (tutorial: SO101_CFG, PhysX preset)
-# ---------------------------------------------------------------------------
-SO_ARM101_CFG = so101.SO101_CFG.replace(
-    spawn=SO101SpawnCfg(
-        **{
-            **vars(so101.SO101_CFG.spawn),
-            "func": _spawn_so101,
-            # The asset instances its collision meshes; binding the contact material needs real prims.
-            "make_uninstanceable": True,
-            "activate_contact_sensors": True,
-            "variants": {"Robot": "robot", "Sensor": "sensors", "Physics": "physx"},
-        }
+OPENARM_HAND_CFG = ArticulationCfg(
+    prim_path="{ENV_REGEX_NS}/Robot",
+    spawn=sim_utils.UsdFileCfg(
+        usd_path=str(OPENARM_HAND_USD),
+        rigid_props=PhysxRigidBodyCfg(disable_gravity=False, max_depenetration_velocity=5.0),
+        articulation_props=[
+            PhysxArticulationCfg(
+                enabled_self_collisions=False, solver_position_iteration_count=8, solver_velocity_iteration_count=0
+            ),
+            NewtonArticulationCfg(self_collision_enabled=False),
+        ],
+    ),
+    init_state=ArticulationCfg.InitialStateCfg(
+        joint_pos={
+            "openarm_(left|right)_joint[1-3]": 0.0,
+            "openarm_(left|right)_joint4": math.pi / 2,
+            "openarm_left_joint5": 1.5,
+            "openarm_right_joint5": -1.5,
+            "openarm_(left|right)_joint[6-7]": 0.0,
+            "[lr]_.*": 0.0,
+        },
     ),
     actuators={
-        "arm": so101.SO101_CFG.actuators["usd"].replace(
+        "openarm_arm": ImplicitActuatorCfg(
             joint_names_expr=ARM_JOINTS,
-            armature=_subset(SYS_ID_ARMATURE, ARM_JOINTS),
-            friction=_subset(PHYSX_JOINT_FRICTION, ARM_JOINTS),
-            dynamic_friction=_subset(PHYSX_JOINT_FRICTION, ARM_JOINTS),
-            viscous_friction=_subset(PHYSX_JOINT_DAMPING, ARM_JOINTS),
+            joint_velocity_limit={
+                "openarm_(left|right)_joint[1-4]": 2.175,
+                "openarm_(left|right)_joint[5-7]": 2.61,
+            },
+            joint_effort_limit={
+                "openarm_(left|right)_joint[1-2]": 40.0,
+                "openarm_(left|right)_joint[3-4]": 27.0,
+                "openarm_(left|right)_joint[5-7]": 7.0,
+            },
+            stiffness=80.0,
+            damping=4.0,
         ),
-        "gripper": so101.SO101_CFG.actuators["usd"].replace(
-            joint_names_expr=["gripper"],
-            armature=_subset(SYS_ID_ARMATURE, ["gripper"]),
-            friction=_subset(PHYSX_JOINT_FRICTION, ["gripper"]),
-            dynamic_friction=_subset(PHYSX_JOINT_FRICTION, ["gripper"]),
-            viscous_friction=_subset(PHYSX_JOINT_DAMPING, ["gripper"]),
-            stiffness={"gripper": PHYSX_GRIPPER_STIFFNESS},
+        "wuji_hands": ImplicitActuatorCfg(
+            joint_names_expr=HAND_JOINTS,
+            stiffness=_hand_field(0),
+            damping=_hand_field(1),
+            joint_effort_limit=_hand_field(2),
+            armature=_hand_field(3),
+            joint_velocity_limit=WUJI_HAND2_VELOCITY_LIMIT,
+            friction=0.0,
         ),
     },
-    soft_joint_pos_limit_factor=0.98,
+    soft_joint_pos_limit_factor=1.0,
 )
-"""Official SO-101 (Isaac Lab 3.0.0 asset) with the tutorial's PhysX contact and joint setup."""
+"""OpenArm bimanual + Wuji Hand 2.2 glove hands. The scene sets the root position."""
