@@ -1,0 +1,17 @@
+{
+    "version": "1.0",
+    "file_records": [
+        {
+            "source_url": "/home/medsort-training/Downloads/wuji-description/hand2/hand2_2/body/usd/right_with_glove/textures/wuji_logo_official_hires.png",
+            "source_hash": "e29965c6e6750338b8903b99ad08d8808bc60ccf",
+            "target_url": "./SubUSDs/textures/wuji_logo_official_hires.png",
+            "target_hash": "6c0615c97049934f91acc2e87f2460d5d326844c"
+        },
+        {
+            "source_url": "/home/medsort-training/Downloads/wuji-description/hand2/hand2_2/body/usd/left_with_glove/textures/wuji_logo_official_hires.png",
+            "source_hash": "a8790bf015ef854619e91fb9c608fd1798780086",
+            "target_url": "./SubUSDs/textures/wuji_logo_official_hires_1.png",
+            "target_hash": "6c0615c97049934f91acc2e87f2460d5d326844c"
+        }
+    ]
+}
