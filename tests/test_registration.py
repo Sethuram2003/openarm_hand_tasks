@@ -18,6 +18,21 @@ def test_task_registrations():
             "env_cfg_entry_point": "openarm_hand_tasks.tasks.sorting.config.robot.env_cfg:SortingEnvCfg",
             "default_agent": "rsl_rl",
         },
+        "OpenarmHandTasks-Arrange-Teacher": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": "openarm_hand_tasks.tasks.arrange.config.robot.env_cfg:ArrangeTeacherEnvCfg",
+            "default_agent": "rsl_rl",
+        },
+        "OpenarmHandTasks-Arrange-Teacher-Play": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": "openarm_hand_tasks.tasks.arrange.config.robot.env_cfg:ArrangeTeacherEnvCfg_PLAY",
+            "default_agent": "rsl_rl",
+        },
+        "OpenarmHandTasks-Arrange-Fill-Play": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": "openarm_hand_tasks.tasks.arrange.config.robot.env_cfg:ArrangeFillEnvCfg_PLAY",
+            "default_agent": "rsl_rl",
+        },
     }
 
     for task_id, expected_values in expected.items():
