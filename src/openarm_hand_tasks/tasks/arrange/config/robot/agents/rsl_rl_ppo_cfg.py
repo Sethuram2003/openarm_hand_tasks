@@ -19,7 +19,7 @@ from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPp
 @configclass
 class ArrangeTeacherPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24
-    max_iterations = 3000
+    max_iterations = 4000
     save_interval = 100
     experiment_name = "openarm_hand_arrange_teacher"
     obs_groups = {"actor": ["policy"], "critic": ["policy"]}

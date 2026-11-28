@@ -12,28 +12,27 @@ from typing import TYPE_CHECKING
 import torch
 
 from .. import layout as L
-from .state import placed_in_slot, target_frames
+from .state import all_placed, get_state, target_frames
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
 
 def target_dropped(
-    env: ManagerBasedRLEnv, below_table: float, table_half_width: float, table_far_x: float
+    env: ManagerBasedRLEnv, below_table: float, table_half_width: float, table_near_x: float, table_far_x: float
 ) -> torch.Tensor:
-    """The target fell off the table: below its top by ``below_table`` or outside its outline."""
+    """The current target fell off the table: below its top by ``below_table`` or outside its outline."""
     c = target_frames(env)["centre"]
-    return (c[:, 2] < L.TABLE_TOP_Z - below_table) | (torch.abs(c[:, 1]) > table_half_width) | (c[:, 0] > table_far_x)
+    return (
+        (c[:, 2] < L.TABLE_TOP_Z - below_table)
+        | (torch.abs(c[:, 1]) > table_half_width)
+        | (c[:, 0] < table_near_x)
+        | (c[:, 0] > table_far_x)
+    )
 
 
-def target_placed(
-    env: ManagerBasedRLEnv,
-    xy_tolerance: float,
-    yaw_tolerance: float,
-    height_tolerance: float,
-    max_speed: float,
-    release_distance: float,
-) -> torch.Tensor:
-    """Success: the target lies in its slot and is let go."""
-    f = target_frames(env)
-    return placed_in_slot(env, f, xy_tolerance, yaw_tolerance, height_tolerance, max_speed, release_distance)
+def target_timeout(env: ManagerBasedRLEnv, seconds: float) -> torch.Tensor:
+    """The current target has not been placed within ``seconds`` of becoming the target."""
+    state = get_state(env)
+    elapsed = (env.episode_length_buf - state.target_since).float() * env.step_dt
+    return ~all_placed(env) & (elapsed > seconds)

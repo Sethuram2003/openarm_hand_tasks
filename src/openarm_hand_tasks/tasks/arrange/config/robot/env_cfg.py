@@ -3,20 +3,20 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Arrange task: the OpenArm with the Wuji hands puts closed artery forceps into the six slots of a tray.
+"""Arrange task: the OpenArm with the Wuji hands puts four closed artery forceps into the sterilizing container.
 
-The scene is the sorting scene (robot on its stand at the Seattle lab table) without the container and the single
-forceps, plus a flat tray of static boxes in front of the robot and several forceps (see ``layout.py``).
+The scene is the sorting scene (robot on its stand at the Seattle lab table) with the NVIDIA SimReady sterilizing
+container (lid off, fixed) turned to face the robot in front of it, the single sorting forceps removed, and four
+forceps that start outside the container: two on each side, at random spots and turns (see ``layout.py``).
 
-Teacher (``ArrangeTeacherEnvCfg``): reinforcement learning on the exact simulator state, one forceps at a time. Each
-environment has four forceps: the target on a start spot beside the tray, its target slot on the same side (each hand
-works its own side), and three others as clutter, either already arranged in other slots or lying on the other start
-spots. Rewards follow Isaac Lab's lift task (reach, lift, coarse and fine goal tracking) with the slot as the goal, a
-heading term near the slot, a bonus for every step the target lies in its slot let go, and a penalty for pushing
-the others around. The episode does not end on success: the bonus keeps paying while the forceps stays placed.
+The forceps are placed one after another: the right hand fills the right half of the container and the left hand the
+left half, two slots each, far row first, the sides alternating. The policy always works on the current target; once
+it lies in its slot and is let go, the next forceps becomes the target. A teacher policy is trained on the exact
+simulator state with rewards shaped like Isaac Lab's lift task (see ``mdp/rewards.py``).
 
-Filling the tray (``ArrangeFillEnvCfg_PLAY``): six forceps on six start spots and an empty tray; the same policy runs
-again and again, an interval event making the next forceps the target each time one is placed.
+Normal human speed: the arm joints are limited to 1.0 rad/s (shoulder, elbow) and 1.5 rad/s (wrist), the finger
+joints to 3.0 rad/s, hand speeds above 0.5 m/s are penalised, and the action-rate and joint-velocity penalties grow
+during training, as in Isaac Lab's reach tasks.
 
 The forceps are closed and locked (hinge held at +8 deg); opening them is a later skill.
 """
@@ -25,10 +25,10 @@ import math
 
 from isaaclab_physx.physics import PhysxCfg
 
-import isaaclab.sim as sim_utils
 from isaaclab.actuators import ImplicitActuatorCfg
-from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.assets import AssetBaseCfg
 from isaaclab.envs import ManagerBasedRLEnvCfg
+from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
@@ -40,33 +40,36 @@ from isaaclab.utils import configclass
 from isaaclab.visualizers import VisualizerCfg
 
 from openarm_hand_tasks.assets.data.Artery_forceps import ARTERY_FORCEPS_CFG
-from openarm_hand_tasks.tasks.sorting.config.robot.env_cfg import SortingSceneCfg
+from openarm_hand_tasks.assets.data.Openarm_hand import OPENARM_HAND_CFG
+from openarm_hand_tasks.assets.data.Sterilizing_container import STERILIZING_CONTAINER_CFG
+from openarm_hand_tasks.tasks.sorting.config.robot.env_cfg import ROBOT_BASE_Z, SortingSceneCfg
 
 from ... import layout as L
 from ... import mdp
 
 ##
-# Tray: floor plate and four walls, static boxes
+# Robot: start pose above the container, joint speeds of a person
 ##
 
-_TRAY_X, _TRAY_Y = L.TRAY_CENTER_XY
-_INNER_X, _INNER_Y = L.TRAY_INNER
-_WALL = L.TRAY_WALL_THICKNESS
-_OUTER_X, _OUTER_Y = _INNER_X + 2 * _WALL, _INNER_Y + 2 * _WALL
-_TRAY_MATERIAL = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.6, 0.62, 0.65), metallic=0.8, roughness=0.35)
-
-
-def _tray_box(size: tuple[float, float, float], pos: tuple[float, float, float], name: str) -> AssetBaseCfg:
-    return AssetBaseCfg(
-        prim_path=f"{{ENV_REGEX_NS}}/Tray{name}",
-        init_state=AssetBaseCfg.InitialStateCfg(pos=pos),
-        spawn=sim_utils.CuboidCfg(
-            size=size, collision_props=sim_utils.UsdPhysicsCollisionCfg(), visual_material=_TRAY_MATERIAL
+ROBOT_CFG = OPENARM_HAND_CFG.replace(
+    init_state=OPENARM_HAND_CFG.init_state.replace(pos=(0.0, 0.0, ROBOT_BASE_Z), joint_pos=L.START_JOINT_POS),
+    actuators={
+        "openarm_arm": OPENARM_HAND_CFG.actuators["openarm_arm"].replace(
+            joint_velocity_limit=L.HUMAN_ARM_JOINT_SPEED
         ),
-    )
+        "wuji_hands": OPENARM_HAND_CFG.actuators["wuji_hands"].replace(
+            joint_velocity_limit=L.HUMAN_FINGER_JOINT_SPEED
+        ),
+    },
+)
 
+##
+# Container: the SimReady one, lid off and fixed, turned to face the robot
+##
 
-_WALL_Z = L.TABLE_TOP_Z + L.TRAY_WALL_HEIGHT / 2
+CONTAINER_CFG = STERILIZING_CONTAINER_CFG.replace(
+    init_state=AssetBaseCfg.InitialStateCfg(pos=L.CONTAINER_POS, rot=L.CONTAINER_ROT)
+)
 
 ##
 # Forceps: closed and held closed (ratchet engaged)
@@ -80,17 +83,20 @@ FORCEPS_LOCKED_CFG = ARTERY_FORCEPS_CFG.replace(
     },
 )
 
+_SPAWN_CENTRES = ((0.285, -0.31), (0.285, -0.415), (0.285, 0.31), (0.285, 0.415))
+"""First spawn, rings towards the robot; the reset event lays the forceps out at random right after."""
 
-def add_forceps(scene, spots: tuple[tuple[float, float, float, float], ...]) -> None:
-    """Add ``forceps_0 .. forceps_{n-1}`` to ``scene``, first spawned on ``spots`` (the reset event places them)."""
-    for k, (x, y, z, yaw) in enumerate(spots):
+
+def add_forceps(scene) -> None:
+    """Add ``forceps_0 .. forceps_3`` to ``scene``."""
+    for k, (cx, cy) in enumerate(_SPAWN_CENTRES):
         setattr(
             scene,
             f"forceps_{k}",
             FORCEPS_LOCKED_CFG.replace(
                 prim_path=f"{{ENV_REGEX_NS}}/Forceps{k}",
                 init_state=FORCEPS_LOCKED_CFG.init_state.replace(
-                    pos=(x, y, z + 0.002), rot=(0.0, 0.0, math.sin(0.5 * yaw), math.cos(0.5 * yaw))
+                    pos=(cx + L.FORCEPS_CENTER_FROM_HINGE, cy, L.START_Z), rot=(0.0, 0.0, 1.0, 0.0)
                 ),
             ),
         )
@@ -103,39 +109,17 @@ def add_forceps(scene, spots: tuple[tuple[float, float, float, float], ...]) -> 
 
 @configclass
 class ArrangeSceneCfg(SortingSceneCfg):
-    """The sorting scene with the tray; the forceps are added by the environment configs."""
-
-    tray_floor = _tray_box(
-        (_OUTER_X, _OUTER_Y, L.TRAY_FLOOR_THICKNESS),
-        (_TRAY_X, _TRAY_Y, L.TABLE_TOP_Z + L.TRAY_FLOOR_THICKNESS / 2),
-        "Floor",
-    )
-    tray_wall_near = _tray_box(
-        (_WALL, _OUTER_Y, L.TRAY_WALL_HEIGHT), (_TRAY_X - (_INNER_X + _WALL) / 2, _TRAY_Y, _WALL_Z), "WallNear"
-    )
-    tray_wall_far = _tray_box(
-        (_WALL, _OUTER_Y, L.TRAY_WALL_HEIGHT), (_TRAY_X + (_INNER_X + _WALL) / 2, _TRAY_Y, _WALL_Z), "WallFar"
-    )
-    tray_wall_right = _tray_box(
-        (_INNER_X, _WALL, L.TRAY_WALL_HEIGHT), (_TRAY_X, _TRAY_Y - (_INNER_Y + _WALL) / 2, _WALL_Z), "WallRight"
-    )
-    tray_wall_left = _tray_box(
-        (_INNER_X, _WALL, L.TRAY_WALL_HEIGHT), (_TRAY_X, _TRAY_Y + (_INNER_Y + _WALL) / 2, _WALL_Z), "WallLeft"
-    )
+    """The sorting scene; the environment config moves the container, swaps the robot and adds the forceps."""
 
 
 ##
 # MDP
 ##
 
-PLACED = {
-    "xy_tolerance": 0.02,
-    "yaw_tolerance": math.radians(15.0),
-    "height_tolerance": 0.01,
-    "max_speed": 0.05,
-    "release_distance": 0.07,
-}
-"""In the slot: centre within 2 cm, heading within 15 deg, on the tray floor, nearly still, palms 7 cm away."""
+IN_SLOT = {"xy_tolerance": 0.015, "yaw_tolerance": math.radians(10.0), "height_tolerance": 0.01, "max_speed": 0.05}
+"""In its slot: centre within 1.5 cm, heading within 10 deg, on the basket floor, nearly still."""
+PLACED = {**IN_SLOT, "release_distance": 0.03}
+"""Placed: in its slot and no fingertip within 3 cm of its centre line."""
 
 
 @configclass
@@ -143,14 +127,14 @@ class ActionsCfg:
     """Joint-position targets around the start pose for both arms and both hands (54)."""
 
     left_arm = mdp.JointPositionActionCfg(
-        asset_name="robot", joint_names=["openarm_left_joint.*"], scale=0.5, use_default_offset=True
+        asset_name="robot", joint_names=["openarm_left_joint.*"], scale=1.0, use_default_offset=True
     )
     right_arm = mdp.JointPositionActionCfg(
-        asset_name="robot", joint_names=["openarm_right_joint.*"], scale=0.5, use_default_offset=True
+        asset_name="robot", joint_names=["openarm_right_joint.*"], scale=1.0, use_default_offset=True
     )
-    left_hand = mdp.JointPositionActionCfg(asset_name="robot", joint_names=["l_.*"], scale=0.5, use_default_offset=True)
+    left_hand = mdp.JointPositionActionCfg(asset_name="robot", joint_names=["l_.*"], scale=1.0, use_default_offset=True)
     right_hand = mdp.JointPositionActionCfg(
-        asset_name="robot", joint_names=["r_.*"], scale=0.5, use_default_offset=True
+        asset_name="robot", joint_names=["r_.*"], scale=1.0, use_default_offset=True
     )
 
 
@@ -160,7 +144,7 @@ class ObservationsCfg:
 
     @configclass
     class PolicyCfg(ObsGroup):
-        """Robot state, target forceps, target slot, hands relative to the target, nearby forceps, last action."""
+        """Robot state, target forceps, its slot, hands relative to it, the other forceps, last action."""
 
         joint_pos = ObsTerm(func=mdp.joint_pos_rel)
         joint_vel = ObsTerm(func=mdp.joint_vel_rel)
@@ -182,42 +166,63 @@ class ObservationsCfg:
 
 @configclass
 class EventCfg:
-    """Reset the robot near its start pose and lay out the forceps."""
+    """Reset the robot near its start pose, lay out the forceps, move on to the next forceps when one is placed."""
 
     reset_robot_joints = EventTerm(
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={"position_range": (-0.05, 0.05), "velocity_range": (0.0, 0.0)},
     )
-    reset_forceps = EventTerm(func=mdp.reset_arrangement, mode="reset", params={"spot_set": "train"})
+    reset_forceps = EventTerm(func=mdp.reset_arrangement, mode="reset")
+    advance_target = EventTerm(func=mdp.advance_target, mode="interval", interval_range_s=(0.1, 0.1), params=PLACED)
 
 
 @configclass
 class RewardsCfg:
-    """Lift-style shaping towards the slot, placement bonus, penalties."""
+    """Lift-style shaping towards the slot (over the rim), placement bonus, penalties.
+
+    The current target's terms pay at most 1 + 15 + 16 * 2 + 5 + 4 = 57 per step (reaching, lifting, slot tracking,
+    fine, alignment). A placed forceps pays 60 per step, more than that, so putting a forceps down, letting go and
+    starting on the next one never lowers the reward.
+    """
 
     reaching = RewTerm(func=mdp.reach_target, weight=1.0, params={"std": 0.1})
-    lifting = RewTerm(func=mdp.target_lifted, weight=15.0, params={"minimal_height": 0.04})
+    lifting = RewTerm(func=mdp.target_lifted, weight=15.0, params={"minimal_height": 0.04, "above_xy": 0.04})
     slot_tracking = RewTerm(
-        func=mdp.slot_tracking, weight=16.0, params={"std": 0.3, "minimal_height": 0.04, "near_xy": 0.05}
+        func=mdp.slot_tracking,
+        weight=16.0,
+        params={"std": 0.3, "minimal_height": 0.04, "above_xy": 0.04, "clearance": 0.06},
     )
-    slot_tracking_fine = RewTerm(
-        func=mdp.slot_tracking, weight=5.0, params={"std": 0.05, "minimal_height": 0.04, "near_xy": 0.05}
-    )
-    alignment = RewTerm(func=mdp.slot_alignment, weight=4.0, params={"std": 0.3, "near_xy": 0.10})
-    placed = RewTerm(func=mdp.placed_bonus, weight=20.0, params=PLACED)
+    slot_fine = RewTerm(func=mdp.slot_fine, weight=5.0, params={"std": 0.05, "above_xy": 0.04})
+    alignment = RewTerm(func=mdp.slot_alignment, weight=4.0, params={"std": 0.3, "near_xy": 0.08})
+    placed = RewTerm(func=mdp.placed_count, weight=60.0, params=IN_SLOT)
     others_displaced = RewTerm(func=mdp.others_displaced, weight=-10.0, params={"threshold": 0.02})
+    hand_overspeed = RewTerm(func=mdp.hand_overspeed, weight=-2.0, params={"max_speed": L.HUMAN_HAND_SPEED})
     action_rate = RewTerm(func=mdp.action_rate_l2, weight=-1e-4)
     joint_vel = RewTerm(func=mdp.joint_vel_l2, weight=-1e-4, params={"asset_cfg": SceneEntityCfg("robot")})
 
 
 @configclass
 class TerminationsCfg:
-    """Timeout, or the target fell off the table."""
+    """Episode time, a forceps not placed in time, or the current forceps fell off the table."""
 
     time_out = DoneTerm(func=mdp.time_out, time_out=True)
+    target_timeout = DoneTerm(func=mdp.target_timeout, time_out=True, params={"seconds": 15.0})
     target_dropped = DoneTerm(
-        func=mdp.target_dropped, params={"below_table": 0.05, "table_half_width": 0.62, "table_far_x": 1.0}
+        func=mdp.target_dropped,
+        params={"below_table": 0.05, "table_half_width": 0.62, "table_near_x": 0.10, "table_far_x": 1.0},
+    )
+
+
+@configclass
+class CurriculumCfg:
+    """Smoother and calmer motion as training goes on (as in Isaac Lab's reach tasks)."""
+
+    action_rate = CurrTerm(
+        func=mdp.modify_reward_weight, params={"term_name": "action_rate", "weight": -0.005, "num_steps": 24000}
+    )
+    joint_vel = CurrTerm(
+        func=mdp.modify_reward_weight, params={"term_name": "joint_vel", "weight": -0.001, "num_steps": 24000}
     )
 
 
@@ -228,7 +233,7 @@ class TerminationsCfg:
 
 @configclass
 class ArrangeTeacherEnvCfg(ManagerBasedRLEnvCfg):
-    """Teacher: place one forceps (of four) into its slot."""
+    """Teacher: place the four forceps one after another into the container."""
 
     sim: SimulationCfg = SimulationCfg()
     scene: ArrangeSceneCfg = ArrangeSceneCfg(num_envs=1024, env_spacing=3.0)
@@ -237,18 +242,19 @@ class ArrangeTeacherEnvCfg(ManagerBasedRLEnvCfg):
     events: EventCfg = EventCfg()
     rewards: RewardsCfg = RewardsCfg()
     terminations: TerminationsCfg = TerminationsCfg()
+    curriculum: CurriculumCfg = CurriculumCfg()
 
     def __post_init__(self) -> None:
         """Scene contents, simulation timing, physics and the viewer."""
-        # not part of this task
-        self.scene.artery_forceps = None
-        self.scene.sterilizing_container = None
-        add_forceps(self.scene, L.TRAIN_SPOTS)
+        self.scene.robot = ROBOT_CFG
+        self.scene.sterilizing_container = CONTAINER_CFG
+        self.scene.artery_forceps = None  # the sorting scene's single forceps
+        add_forceps(self.scene)
         # timing of Wuji's Isaac Lab hand config (wuji-isaaclab): physics dt 0.01 s, decimation 2 -> 50 Hz control
         self.sim.dt = 0.01
         self.decimation = 2
         self.sim.render_interval = self.decimation
-        self.episode_length_s = 12.0
+        self.episode_length_s = 60.0  # four forceps, at most 15 s each
         # PhysX, as Isaac Lab's lift task sets it for many contacting objects, plus one GPU partition
         # (Isaac Lab known issue for more than 32 envs with an articulation of over 64 links)
         self.sim.physics = PhysxCfg(
@@ -257,34 +263,13 @@ class ArrangeTeacherEnvCfg(ManagerBasedRLEnvCfg):
             gpu_found_lost_pairs_capacity=2**26,
             gpu_max_num_partitions=1,
         )
-        self.sim.default_visualizer_cfg = VisualizerCfg(eye=(1.6, -1.3, 0.9), lookat=(0.35, 0.0, 0.05))
+        self.sim.default_visualizer_cfg = VisualizerCfg(eye=(1.6, -1.3, 0.9), lookat=(0.3, 0.0, 0.05))
 
 
 @configclass
 class ArrangeTeacherEnvCfg_PLAY(ArrangeTeacherEnvCfg):
-    """Teacher with a few environments, for watching a checkpoint."""
+    """A few environments, for watching a checkpoint fill the container."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        self.scene.num_envs = 16
-
-
-@configclass
-class ArrangeFillEnvCfg_PLAY(ArrangeTeacherEnvCfg):
-    """Fill the whole tray: six forceps, empty tray, the next forceps becomes the target after each placement."""
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        self.scene.num_envs = 1
-        add_forceps(self.scene, L.FILL_SPOTS)  # forceps_0 .. forceps_5, replacing the four of the teacher
-        self.events.reset_forceps.params = {
-            "spot_set": "fill",
-            "clutter_in_slot_prob": 0.0,
-            "spot_xy_jitter": 0.003,
-            "spot_yaw_jitter": 0.03,
-        }
-        self.events.advance_target = EventTerm(
-            func=mdp.advance_fill_target, mode="interval", interval_range_s=(0.2, 0.2), params=PLACED
-        )
-        self.rewards.others_displaced = None  # the placed forceps have moved from their start spots on purpose
-        self.episode_length_s = 120.0
+        self.scene.num_envs = 4

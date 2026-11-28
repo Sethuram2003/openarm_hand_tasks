@@ -14,30 +14,66 @@ from typing import TYPE_CHECKING
 import torch
 
 from .. import layout as L
-from .state import get_state, placed_in_slot, target_frames
+from .state import get_state, target_frames, target_placed
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
+
+_HALF_LEN = L.FORCEPS_CENTER_FROM_HINGE + L.FORCEPS_BACK  # 0.0945: the closed instrument is symmetric about its centre
+
+
+def _corners(cx: float, cy: float, yaw: float, inflate: float) -> list[tuple[float, float]]:
+    c, s = math.cos(yaw), math.sin(yaw)
+    hl, hw = _HALF_LEN + inflate, L.FORCEPS_HALF_WIDTH + inflate
+    return [(cx + a * hl * c - b * hw * s, cy + a * hl * s + b * hw * c) for a in (-1, 1) for b in (-1, 1)]
+
+
+def _overlap(a: list[tuple[float, float]], b: list[tuple[float, float]]) -> bool:
+    """Separating-axis test of two rectangles given by their corners (axes from their edges)."""
+    for poly in (a, b):
+        for i, j in ((0, 1), (0, 2)):
+            ax, ay = poly[j][0] - poly[i][0], poly[j][1] - poly[i][1]
+            pa = [ax * x + ay * y for x, y in a]
+            pb = [ax * x + ay * y for x, y in b]
+            if max(pa) < min(pb) or max(pb) < min(pa):
+                return False
+    return True
+
+
+def _sample_side(side: int, yaw_jitter: float, max_tries: int) -> list[tuple[float, float, float]]:
+    """Centres (x, y) and yaw of the inner and the outer forceps on one side (side -1: right, +1: left)."""
+    rim = L.CONTAINER_HALF_OUTER[1] + L.START_CLEARANCE
+    for _ in range(max_tries):
+        poses, corners = [], []
+        for y_lo, y_hi in L.START_CENTRE_ABS_Y:
+            cx = random.uniform(*L.START_CENTRE_X)
+            cy = side * random.uniform(y_lo, y_hi)
+            yaw = random.choice((0.0, math.pi)) + random.uniform(-yaw_jitter, yaw_jitter)
+            poses.append((cx, cy, yaw))
+            corners.append(_corners(cx, cy, yaw, 0.0))
+        clear_of_rim = all(min(abs(y) for _, y in c) >= rim for c in corners)
+        on_table = all(max(abs(y) for _, y in c) <= 0.62 and min(x for x, _ in c) >= 0.115 for c in corners)
+        apart = not _overlap(
+            _corners(*poses[0], 0.5 * L.START_CLEARANCE), _corners(*poses[1], 0.5 * L.START_CLEARANCE)
+        )
+        if clear_of_rim and on_table and apart:
+            return poses
+    # fallback: both straight, rings towards the robot
+    return [(0.285, side * 0.31, math.pi), (0.285, side * 0.415, math.pi)]
 
 
 def reset_arrangement(
     env: ManagerBasedRLEnv,
     env_ids: torch.Tensor | slice | None,
-    spot_set: str = "train",
-    clutter_in_slot_prob: float = 0.5,
-    spot_xy_jitter: float = 0.015,
-    spot_yaw_jitter: float = 0.17,
-    slot_xy_jitter: float = 0.004,
-    slot_yaw_jitter: float = 0.05,
+    yaw_jitter: float = L.START_YAW_JITTER,
+    max_tries: int = 50,
 ):
-    """Put every forceps down closed and pick the target and its slot.
+    """Lay all forceps out closed on the table beside the container, at random, and plan the placing.
 
-    ``spot_set="train"``: forceps_0 is the target. A side (right or left hand) is drawn, then a free slot and a start
-    spot on that side. Every other forceps is clutter: with ``clutter_in_slot_prob`` it lies already arranged in
-    another slot, otherwise on another start spot.
-
-    ``spot_set="fill"``: forceps k lies on fill spot k, the tray is empty, and the targets follow ``FILL_ORDER``
-    (forceps k into slot k); :func:`advance_fill_target` moves to the next one when a forceps is placed.
+    Two forceps per side (an inner and an outer one), each at a random spot and turn (rings towards the robot or
+    away from it), apart from each other and clear of the container. Which forceps lies where is random. Each side's
+    forceps go into that side's slots, the one placed first into the far row; the sides alternate, starting at
+    random. The first forceps of that order becomes the target.
     """
     state = get_state(env)
     device = env.device
@@ -46,57 +82,38 @@ def reset_arrangement(
     num = len(env_ids)
     if num == 0:
         return
-    spots = L.TRAIN_SPOTS if spot_set == "train" else L.FILL_SPOTS
-    spot_side = L.TRAIN_SPOT_SIDE if spot_set == "train" else L.FILL_SPOT_SIDE
-    num_forceps = state.num_forceps
-    num_slots = len(L.SLOTS)
-    if spot_set == "fill" and num_forceps != len(L.FILL_SPOTS):
-        raise ValueError(f"Filling the tray needs {len(L.FILL_SPOTS)} forceps, the scene has {num_forceps}.")
-    if spot_set == "train" and num_forceps - 1 > (num_slots - 1) + (len(spots) - 1):
-        raise ValueError(f"Too many forceps ({num_forceps}) for the free slots and start spots.")
+    if state.num_forceps != 4:
+        raise ValueError(f"The arrangement needs 4 forceps (two per hand), the scene has {state.num_forceps}.")
 
-    poses = torch.zeros(num, num_forceps, 4)  # hinge x, y, z, yaw in the environment frame
-    target_obj, target_slot = [], []
+    poses = torch.zeros(num, 4, 4)  # per forceps asset: hinge x, y, z, yaw (environment frame)
+    order = torch.zeros(num, 4, dtype=torch.long)
+    assigned = torch.zeros(num, 4, dtype=torch.long)
     for row in range(num):
-        if spot_set == "fill":
-            for k in range(num_forceps):
-                x, y, z, yaw = spots[k]
-                poses[row, k] = torch.tensor(
+        assets = list(range(4))
+        random.shuffle(assets)  # which asset lies where
+        firsts, seconds = [], []
+        for side_index, side in enumerate((-1, 1)):  # right, left
+            spots = _sample_side(side, yaw_jitter, max_tries)
+            side_assets = assets[2 * side_index : 2 * side_index + 2]
+            for asset, (cx, cy, yaw) in zip(side_assets, spots):
+                poses[row, asset] = torch.tensor(
                     [
-                        x + random.uniform(-spot_xy_jitter, spot_xy_jitter),
-                        y + random.uniform(-spot_xy_jitter, spot_xy_jitter),
-                        z,
-                        yaw + random.uniform(-spot_yaw_jitter, spot_yaw_jitter),
+                        cx - L.FORCEPS_CENTER_FROM_HINGE * math.cos(yaw),
+                        cy - L.FORCEPS_CENTER_FROM_HINGE * math.sin(yaw),
+                        L.START_Z,
+                        yaw,
                     ]
                 )
-            target_obj.append(L.FILL_ORDER[0])
-            target_slot.append(L.FILL_ORDER[0])
-            continue
-
-        side = random.randrange(2)
-        slot = random.choice([s for s in range(num_slots) if L.SLOT_SIDE[s] == side])
-        spot = random.choice([p for p in range(len(spots)) if spot_side[p] == side])
-        free_slots = [s for s in range(num_slots) if s != slot]
-        free_spots = [p for p in range(len(spots)) if p != spot]
-        random.shuffle(free_slots)
-        random.shuffle(free_spots)
-        placements = [("spot", spot)]
-        for _ in range(1, num_forceps):
-            in_slot = (random.random() < clutter_in_slot_prob and free_slots) or not free_spots
-            placements.append(("slot", free_slots.pop()) if in_slot else ("spot", free_spots.pop()))
-        for k, (kind, index) in enumerate(placements):
-            x, y, z, yaw = L.SLOTS[index] if kind == "slot" else spots[index]
-            xy_j, yaw_j = (slot_xy_jitter, slot_yaw_jitter) if kind == "slot" else (spot_xy_jitter, spot_yaw_jitter)
-            poses[row, k] = torch.tensor(
-                [
-                    x + random.uniform(-xy_j, xy_j),
-                    y + random.uniform(-xy_j, xy_j),
-                    z,
-                    yaw + random.uniform(-yaw_j, yaw_j),
-                ]
-            )
-        target_obj.append(0)
-        target_slot.append(slot)
+            random.shuffle(side_assets)  # which of the two is placed first
+            far_slot, near_slot = (0, 1) if side_index == 0 else (2, 3)
+            assigned[row, side_assets[0]] = far_slot
+            assigned[row, side_assets[1]] = near_slot
+            firsts.append(side_assets[0])
+            seconds.append(side_assets[1])
+        if random.random() < 0.5:
+            firsts.reverse()
+            seconds.reverse()
+        order[row] = torch.tensor([firsts[0], firsts[1], seconds[0], seconds[1]])
 
     poses = poses.to(device)
     origins = env.scene.env_origins[env_ids]
@@ -113,25 +130,34 @@ def reset_arrangement(
         joint_pos = torch.full((num, asset.num_joints), L.FORCEPS_CLOSED_ANGLE, device=device)
         asset.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
         asset.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(joint_pos), env_ids=env_ids)
+        # the hinge drive must hold the closed angle: Isaac Lab 3 starts joint targets at zero (8 deg open)
+        asset.actuators.target_command.set_position_index(value=joint_pos, env_ids=env_ids)
 
-    state.target_obj[env_ids] = torch.tensor(target_obj, dtype=torch.long, device=device)
-    state.target_slot[env_ids] = torch.tensor(target_slot, dtype=torch.long, device=device)
+    order = order.to(device)
+    assigned = assigned.to(device)
+    state.order[env_ids] = order
+    state.assigned_slot[env_ids] = assigned
+    state.step[env_ids] = 0
+    state.target_obj[env_ids] = order[:, 0]
+    state.target_slot[env_ids] = assigned.gather(1, order[:, :1]).squeeze(1)
+    state.target_since[env_ids] = 0
     state.placed[env_ids] = False
-    state.fill_step[env_ids] = 0
     state.reset_pos[env_ids] = poses[:, :, :3]
 
 
-def advance_fill_target(
+def advance_target(
     env: ManagerBasedRLEnv,
     env_ids: torch.Tensor | slice | None,
     xy_tolerance: float = 0.02,
     yaw_tolerance: float = math.radians(15.0),
     height_tolerance: float = 0.01,
     max_speed: float = 0.05,
-    release_distance: float = 0.07,
+    release_distance: float = 0.03,
 ):
-    """Filling the whole tray: once the target forceps lies in its slot, make the next one in ``FILL_ORDER`` the
-    target. Runs as an interval event."""
+    """Once the target forceps lies in its slot and is let go, mark it placed and make the next one the target.
+
+    Runs as an interval event. After the last forceps the target stays on it.
+    """
     state = get_state(env)
     device = env.device
     selected = torch.zeros(env.num_envs, dtype=torch.bool, device=device)
@@ -140,15 +166,21 @@ def advance_fill_target(
     else:
         selected[env_ids] = True
     frames = target_frames(env)
-    done = selected & placed_in_slot(
-        env, frames, xy_tolerance, yaw_tolerance, height_tolerance, max_speed, release_distance
+    done = (
+        selected
+        & ~state.placed.all(dim=1)
+        & target_placed(env, frames, xy_tolerance, yaw_tolerance, height_tolerance, max_speed, release_distance)
     )
     rows = done.nonzero(as_tuple=True)[0]
     if len(rows) == 0:
         return
     state.placed[rows, state.target_obj[rows]] = True
-    order = torch.tensor(L.FILL_ORDER, dtype=torch.long, device=device)
-    step = torch.clamp(state.fill_step[rows] + 1, max=len(L.FILL_ORDER) - 1)
-    state.fill_step[rows] = step
-    state.target_obj[rows] = order[step]
-    state.target_slot[rows] = order[step]
+    nxt = state.step[rows] + 1
+    more = nxt < state.num_forceps
+    rows, nxt = rows[more], nxt[more]
+    if len(rows) == 0:
+        return
+    state.step[rows] = nxt
+    state.target_obj[rows] = state.order[rows, nxt]
+    state.target_slot[rows] = state.assigned_slot[rows, state.target_obj[rows]]
+    state.target_since[rows] = env.episode_length_buf[rows]
