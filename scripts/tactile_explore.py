@@ -5,12 +5,17 @@
 
 """Tactile mapping: both hands feel a cube and a ball with their fingertips only; watch the 3D map build up.
 
-    # objects held in place (pure shape mapping)
-    uv run --extra isaacsim python scripts/tactile_explore.py --task OpenarmHandTasks-TactileMapping-Robot --viz kit
+Run it from the Isaac Lab checkout, like ``isaaclab train`` (``-p`` uses the same Python and Isaac Sim runtime)::
 
+    cd ~/IsaacLab
+    # objects held in place (pure shape mapping)
+    uv run isaaclab -p <openarm_hand_tasks>/scripts/tactile_explore.py \
+        --task OpenarmHandTasks-TactileMapping-Robot --viz kit
     # free objects that a touch can push (map + object tracking, tactile SLAM)
-    uv run --extra isaacsim python scripts/tactile_explore.py \
+    uv run isaaclab -p <openarm_hand_tasks>/scripts/tactile_explore.py \
         --task OpenarmHandTasks-TactileMapping-Free-Robot --viz kit
+
+(or, from this project's own uv environment: ``uv run --extra isaacsim python scripts/tactile_explore.py ...``)
 
 Useful options: ``--strategy systematic`` (fixed touch pattern instead of next-best touch), ``--max_probes 60``,
 ``--noise ideal`` (perfect sensors), ``--num_envs 8 --viz none`` (many explorations at once, for statistics),

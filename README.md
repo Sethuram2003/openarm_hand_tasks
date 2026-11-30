@@ -18,12 +18,28 @@ the viewer shows the map growing, and at the end the robot says what it felt, e.
 
 ### Run it
 
-```bash
-# objects held in place: pure shape mapping
-uv run --extra isaacsim python scripts/tactile_explore.py --task OpenarmHandTasks-TactileMapping-Robot --viz kit
+It is an Isaac Lab task like the others (Isaac Sim provides the PhysX physics and the `--viz kit` window), but it
+is not trained: the touching skill is an algorithm, so it is started with a script instead of `isaaclab train`.
+Run it from the Isaac Lab checkout you train in, through the `isaaclab` CLI's `-p` option (same Python and Isaac
+Sim runtime as `isaaclab train`); `OPENARM` is this repository's folder:
 
-# free objects that a touch can push: map + object tracking (tactile SLAM)
-uv run --extra isaacsim python scripts/tactile_explore.py --task OpenarmHandTasks-TactileMapping-Free-Robot --viz kit
+```bash
+cd ~/IsaacLab
+OPENARM=/path/to/openarm_hand_tasks   # where this repo is checked out (on the tactile-mapping branch)
+
+# 1. the two new tasks are registered
+uv run isaaclab list_envs | grep TactileMapping
+
+# 2. just look at the scene: robot with pointing hands, cube and ball on the table, arms holding still
+uv run isaaclab zero_agent --task OpenarmHandTasks-TactileMapping-Robot --viz kit
+
+# 3. the skill: objects held in place, pure shape mapping
+uv run isaaclab -p $OPENARM/scripts/tactile_explore.py --task OpenarmHandTasks-TactileMapping-Robot --viz kit
+
+# 4. free objects that a touch can push: map + object tracking (tactile SLAM)
+uv run isaaclab -p $OPENARM/scripts/tactile_explore.py --task OpenarmHandTasks-TactileMapping-Free-Robot --viz kit
+
+# (from this project's own uv environment instead: uv run --extra isaacsim python scripts/tactile_explore.py ...)
 
 # options
 #   --strategy systematic      fixed touch pattern instead of "touch where the map is least sure"
@@ -32,10 +48,13 @@ uv run --extra isaacsim python scripts/tactile_explore.py --task OpenarmHandTask
 #   --num_envs 8 --viz none    many explorations at once, headless, for statistics
 #   --map_device cuda          run the map's Gaussian-process maths on the GPU
 
-# look at a result afterwards (only needs numpy + matplotlib), or replay how it grew
-uv run python scripts/tactile_map_view.py outputs/tactile_mapping/<task>/<time>/env0
-uv run python scripts/tactile_map_view.py outputs/tactile_mapping/<task>/<time>/env0 --animate --save growth.gif
+# look at a result afterwards (only needs numpy + matplotlib), or replay how it grew; results are written below
+# the folder you run from (here ~/IsaacLab/outputs/tactile_mapping/...)
+uv run python $OPENARM/scripts/tactile_map_view.py outputs/tactile_mapping/<task>/<time>/env0
+uv run python $OPENARM/scripts/tactile_map_view.py outputs/tactile_mapping/<task>/<time>/env0 --animate --save growth.gif
 ```
+
+Do not use `isaaclab train` / `play` with these tasks: they have no RL agent configuration.
 
 In the viewer:
 
