@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
+from .gpis import outside_inference_mode
 from .surface import box_mesh, cylinder_mesh, sphere_mesh
 
 _DT = torch.float64
@@ -64,6 +65,30 @@ def sdf_cylinder(
     return outside.clamp_min(0.0) + inside
 
 
+def rotvec_to_matrix(w: torch.Tensor) -> torch.Tensor:
+    """Rotation matrix of a rotation vector (axis * angle), differentiable everywhere."""
+    theta = torch.sqrt((w * w).sum() + 1e-18)
+    k = w / theta
+    K = torch.stack([torch.stack([0 * k[0], -k[2], k[1]]), torch.stack([k[2], 0 * k[0], -k[0]]),
+                     torch.stack([-k[1], k[0], 0 * k[0]])])  # fmt: skip
+    eye = torch.eye(3, dtype=w.dtype, device=w.device)
+    return eye + torch.sin(theta) * K + (1.0 - torch.cos(theta)) * (K @ K)
+
+
+def sdf_box_rot(x: torch.Tensor, center: torch.Tensor, half: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
+    """Signed distance to a box of any orientation (``R`` columns are its axes)."""
+    q = ((x - center) @ R).abs() - half
+    outside = _norm(q.clamp_min(0.0)) - 1e-7
+    inside = q.max(dim=-1).values.clamp_max(0.0)
+    return outside.clamp_min(0.0) + inside
+
+
+def sdf_cylinder_rot(x: torch.Tensor, center: torch.Tensor, radius: torch.Tensor, half_height: torch.Tensor,
+                     R: torch.Tensor) -> torch.Tensor:  # fmt: skip
+    """Signed distance to a cylinder of any orientation (axis = third column of ``R``)."""
+    return sdf_cylinder((x - center) @ R, torch.zeros_like(center), radius, half_height)
+
+
 @dataclass
 class ShapeEstimate:
     """A recognised object: primitive kind, a human label, pose and size (metres, radians)."""
@@ -80,24 +105,37 @@ class ShapeEstimate:
     score: float = float("inf")
     n_points: int = 0
     candidates: dict[str, dict] = field(default_factory=dict)
+    rotation: np.ndarray | None = None
+    """(3, 3) axes of a box or cylinder of any orientation (columns); None: vertical axis turned by ``yaw``."""
+
+    @property
+    def axes(self) -> np.ndarray:
+        """(3, 3) object axes as columns."""
+        if self.rotation is not None:
+            return np.asarray(self.rotation, dtype=float)
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
 
     def sdf(self, x: torch.Tensor) -> torch.Tensor:
         c = _t(self.center).to(x.device)
         if self.kind == "sphere":
             return sdf_sphere(x, c, torch.tensor(self.radius, dtype=_DT, device=x.device))
+        R = _t(self.axes).to(x.device)
         if self.kind == "box":
-            return sdf_box(x, c, _t(self.size / 2.0).to(x.device), torch.tensor(self.yaw, dtype=_DT, device=x.device))
-        return sdf_cylinder(
+            return sdf_box_rot(x, c, _t(self.size / 2.0).to(x.device), R)
+        return sdf_cylinder_rot(
             x, c, torch.tensor(self.radius, dtype=_DT, device=x.device),
-            torch.tensor(self.size[2] / 2.0, dtype=_DT, device=x.device),
+            torch.tensor(self.size[2] / 2.0, dtype=_DT, device=x.device), R,
         )  # fmt: skip
 
     def mesh(self) -> tuple[np.ndarray, np.ndarray]:
         if self.kind == "sphere":
             return sphere_mesh(self.center, float(self.radius))
         if self.kind == "box":
-            return box_mesh(self.center, self.size / 2.0, self.yaw)
-        return cylinder_mesh(self.center, float(self.radius), float(self.size[2] / 2.0))
+            v, f = box_mesh(np.zeros(3), self.size / 2.0, 0.0)
+        else:
+            v, f = cylinder_mesh(np.zeros(3), float(self.radius), float(self.size[2] / 2.0))
+        return v @ self.axes.T + self.center, f
 
     def describe(self) -> str:
         cm = self.size * 100.0
@@ -105,7 +143,8 @@ class ShapeEstimate:
             return f"{self.label}: diameter {2 * self.radius * 100:.1f} cm"
         if self.kind == "cylinder":
             return f"{self.label}: diameter {2 * self.radius * 100:.1f} cm, height {cm[2]:.1f} cm"
-        return f"{self.label}: {cm[0]:.1f} x {cm[1]:.1f} x {cm[2]:.1f} cm, yaw {math.degrees(self.yaw):.0f} deg"
+        turn = "" if self.rotation is not None else f", yaw {math.degrees(self.yaw):.0f} deg"
+        return f"{self.label}: {cm[0]:.1f} x {cm[1]:.1f} x {cm[2]:.1f} cm{turn}"
 
     def as_dict(self) -> dict:
         return {
@@ -114,6 +153,7 @@ class ShapeEstimate:
             "center": [float(v) for v in self.center],
             "size": [float(v) for v in self.size],
             "yaw_deg": math.degrees(self.yaw),
+            "axes": self.axes.tolist(),
             "radius": None if self.radius is None else float(self.radius),
             "rms_mm": self.rms * 1000.0,
             "n_points": self.n_points,
@@ -318,6 +358,151 @@ def _fit_cylinder(P, N, F, table_z, rest, free_margin, delta):
             "sdf": lambda x, c=c, r=r, hz=hz: sdf_cylinder(x, c, r, hz)}  # fmt: skip
 
 
+# ------------------------------------------------------------------------------------------------------------
+# fits of any orientation (objects held in the hand, no support surface)
+# ------------------------------------------------------------------------------------------------------------
+
+
+def _polar(G: np.ndarray) -> np.ndarray:
+    """Nearest rotation to a 3x3 matrix."""
+    U, _, Vt = np.linalg.svd(G)
+    D = np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))])
+    return U @ D @ Vt
+
+
+def _random_rotation(rng: np.random.Generator) -> np.ndarray:
+    q = rng.normal(size=4)
+    x, y, z, w = q / np.linalg.norm(q)
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])  # fmt: skip
+
+
+def axes_from_normals(N: np.ndarray, starts: int = 16, iterations: int = 60, seed: int = 0) -> np.ndarray:
+    """Box axes (columns) from contact normals: the rotation whose axes the normals line up with best.
+
+    Maximises sum_i sum_k (n_i . r_k)^4, which peaks when every normal lies along an axis (any face of a box), by
+    the fixed-point iteration R <- polar(sum_i n_i (n_i^T R)^3) from several starts (the dominant-normal frame and
+    random rotations). Unlike the principal axes of the normals' scatter, this is defined when all faces are touched
+    about evenly.
+    """
+    N = np.asarray(N, dtype=float).reshape(-1, 3)
+    S = N.T @ N
+    a1 = np.linalg.eigh(S)[1][:, -1]
+    Np = N - (N @ a1)[:, None] * a1
+    a2 = np.linalg.eigh(Np.T @ Np)[1][:, -1]
+    a2 = a2 - (a2 @ a1) * a1
+    a2 /= max(np.linalg.norm(a2), 1e-9)
+    rng = np.random.default_rng(seed)
+    inits = [np.stack([a1, a2, np.cross(a1, a2)], axis=1)] + [_random_rotation(rng) for _ in range(starts)]
+    best, best_val = inits[0], -np.inf
+    for R in inits:
+        for _ in range(iterations):
+            R_new = _polar(N.T @ (N @ R) ** 3)
+            if np.abs(R_new - R).max() < 1e-9:
+                R = R_new
+                break
+            R = R_new
+        val = float(((N @ R) ** 4).sum())
+        if val > best_val + 1e-12:
+            best, best_val = R, val
+    return best
+
+
+def _matrix_to_rotvec(R: np.ndarray) -> np.ndarray:
+    angle = math.acos(float(np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)))
+    if angle < 1e-6:
+        return np.full(3, 1e-6)
+    if abs(angle - math.pi) < 1e-4:  # 180 deg: axis from the diagonal
+        axis = np.sqrt(np.clip((np.diag(R) + 1.0) / 2.0, 0.0, None))
+        return axis / max(np.linalg.norm(axis), 1e-9) * angle
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / (2.0 * math.sin(angle))
+    return w * angle
+
+
+def _extent_init(u: np.ndarray, nl: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Centre and half extents along each local axis from touched faces (unseen sides like the seen ones)."""
+    dims = u.shape[1]
+    faces = []
+    for k in range(dims):
+        plus, minus = u[nl[:, k] > 0.75, k], u[nl[:, k] < -0.75, k]
+        faces.append((plus.mean() if len(plus) else None, minus.mean() if len(minus) else None))
+    known = [0.5 * (p - m) for p, m in faces if p is not None and m is not None]
+    guess = max(known) if known else max(0.5 * float(np.ptp(u, axis=0).max()), 0.01)
+    center, half = np.zeros(dims), np.zeros(dims)
+    for k, (p, m) in enumerate(faces):
+        lo_all, hi_all = u[:, k].min(), u[:, k].max()
+        if p is not None and m is not None:
+            hi, lo = p, m
+        elif p is not None:
+            hi, lo = p, min(lo_all, p - 2.0 * guess)
+        elif m is not None:
+            lo, hi = m, max(hi_all, m + 2.0 * guess)
+        else:
+            mid, h = 0.5 * (lo_all + hi_all), max(0.5 * (hi_all - lo_all), guess)
+            lo, hi = mid - h, mid + h
+        center[k], half[k] = 0.5 * (hi + lo), max(0.5 * (hi - lo), 0.004)
+    return center, half
+
+
+def _fit_box_3d(P, N, F, free_margin, delta, symmetry_weight=0.02):
+    R0 = axes_from_normals(N)
+    c0 = P.mean(0)
+    cl, half0 = _extent_init((P - c0) @ R0, N @ R0)
+    w = _t(_matrix_to_rotvec(R0)).clone().requires_grad_(True)
+    c = _t(c0 + R0 @ cl).clone().requires_grad_(True)
+    lh = _t(np.log(half0)).clone().requires_grad_(True)
+    Pt, Ft = _t(P), _t(F) if len(F) else None
+
+    def loss():
+        R, half = rotvec_to_matrix(w), lh.exp()
+        val = _huber(sdf_box_rot(Pt, c, half, R), delta).mean()
+        if Ft is not None:
+            val = val + 10.0 * (torch.relu(free_margin - sdf_box_rot(Ft, c, half, R)) ** 2).mean()
+        return val + symmetry_weight * delta * ((half - half.mean()) ** 2).sum()
+
+    _lbfgs([w, c, lh], loss)
+    R, c, half = rotvec_to_matrix(w).detach(), c.detach(), lh.exp().detach()
+    return {"center": c.numpy(), "half": half.numpy(), "yaw": 0.0, "rotation": R.numpy(), "params": 9,
+            "sdf": lambda x, c=c, h=half, R=R: sdf_box_rot(x, c, h, R)}  # fmt: skip
+
+
+def _fit_cylinder_3d(P, N, F, free_margin, delta):
+    axis = np.linalg.eigh(N.T @ N)[1][:, 0]  # the axis is the direction the side normals do not point along
+    side = np.abs(N @ axis) < 0.5
+    if side.sum() < 4:
+        return None
+    e1 = np.cross(axis, [1.0, 0.0, 0.0] if abs(axis[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    R0 = np.stack([e1, np.cross(axis, e1), axis], axis=1)
+    c0 = P.mean(0)
+    u = (P - c0) @ R0
+    circ = _circle_fit(u[side, :2])
+    if circ is None or not (0.003 < circ[1] < 0.3):
+        return None
+    zc = 0.5 * (u[:, 2].max() + u[:, 2].min())
+    w = _t(_matrix_to_rotvec(R0)).clone().requires_grad_(True)
+    c = _t(c0 + R0 @ np.array([circ[0][0], circ[0][1], zc])).clone().requires_grad_(True)
+    lr = torch.tensor(math.log(circ[1]), dtype=_DT, requires_grad=True)
+    lhz = torch.tensor(math.log(max(0.5 * float(np.ptp(u[:, 2])), 0.004)), dtype=_DT, requires_grad=True)
+    Pt, Ft = _t(P), _t(F) if len(F) else None
+
+    def loss():
+        R = rotvec_to_matrix(w)
+        val = _huber(sdf_cylinder_rot(Pt, c, lr.exp(), lhz.exp(), R), delta).mean()
+        if Ft is not None:
+            val = val + 10.0 * (torch.relu(free_margin - sdf_cylinder_rot(Ft, c, lr.exp(), lhz.exp(), R)) ** 2).mean()
+        return val
+
+    _lbfgs([w, c, lr, lhz], loss)
+    R, c, r, hz = rotvec_to_matrix(w).detach(), c.detach(), lr.exp().detach(), lhz.exp().detach()
+    return {"center": c.numpy(), "radius": float(r), "half_height": float(hz), "rotation": R.numpy(), "params": 7,
+            "sdf": lambda x, c=c, r=r, hz=hz, R=R: sdf_cylinder_rot(x, c, r, hz, R)}  # fmt: skip
+
+
+@outside_inference_mode
 def fit_shapes(
     points: np.ndarray,
     normals: np.ndarray,
@@ -336,7 +521,9 @@ def fit_shapes(
         normals: Outward normals at the contacts (M, 3).
         free: Free-space points near the object (F, 3) that the object must not contain.
         table_z: Height of the support surface (for the box and cylinder bottoms).
-        rest_on_table: Whether boxes and cylinders stand on the support surface.
+        rest_on_table: Whether boxes and cylinders stand on the support surface (vertical axis). Without a support
+            surface (``table_z`` None, e.g. an object held in the hand) boxes and cylinders of any orientation are
+            fitted.
         noise_floor: Expected contact noise [m] (limits how much a better fit can count).
         free_margin: Free points must be at least this far outside the fitted surface [m].
         min_points: Fewest contacts to attempt a fit.
@@ -349,11 +536,14 @@ def fit_shapes(
     N = N / np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-9)
     F = np.zeros((0, 3)) if free is None else np.asarray(free, dtype=float).reshape(-1, 3)
     delta = 2.0 * noise_floor
-    fits = {
-        "sphere": _fit_sphere(P, N, F, free_margin, delta),
-        "box": _fit_box(P, N, F, table_z, rest_on_table, free_margin, delta),
-        "cylinder": _fit_cylinder(P, N, F, table_z, rest_on_table, free_margin, delta),
-    }
+    on_table = rest_on_table and table_z is not None
+    fits = {"sphere": _fit_sphere(P, N, F, free_margin, delta)}
+    if on_table:
+        fits["box"] = _fit_box(P, N, F, table_z, True, free_margin, delta)
+        fits["cylinder"] = _fit_cylinder(P, N, F, table_z, True, free_margin, delta)
+    else:
+        fits["box"] = _fit_box_3d(P, N, F, free_margin, delta)
+        fits["cylinder"] = _fit_cylinder_3d(P, N, F, free_margin, delta)
     m = len(P)
     Pt = _t(P)
     Ft = _t(F) if len(F) else None
@@ -385,9 +575,10 @@ def fit_shapes(
     elif best == "box":
         size = 2.0 * fit["half"]
         label = "cube" if size.max() / max(size.min(), 1e-6) < 1.2 else "box"
-        est = ShapeEstimate("box", label, fit["center"], size, fit["yaw"])
+        est = ShapeEstimate("box", label, fit["center"], size, fit["yaw"], rotation=fit.get("rotation"))
     else:
         r, hz = fit["radius"], fit["half_height"]
-        est = ShapeEstimate("cylinder", "cylinder", fit["center"], np.array([2 * r, 2 * r, 2 * hz]), 0.0, r)
+        est = ShapeEstimate("cylinder", "cylinder", fit["center"], np.array([2 * r, 2 * r, 2 * hz]), 0.0, r,
+                            rotation=fit.get("rotation"))  # fmt: skip
     est.rms, est.score, est.n_points, est.candidates = fit["rms"], fit["score"], m, scored
     return est

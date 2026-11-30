@@ -26,11 +26,28 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from .shapes import sdf_box, sdf_sphere
+from .shapes import sdf_box_rot, sdf_sphere
 from .surface import box_mesh, sample_mesh, sphere_mesh
 
 if TYPE_CHECKING:
     from .mapper import ObjectModel
+
+
+def quat_xyzw_to_matrix(q) -> np.ndarray:
+    x, y, z, w = (float(v) for v in q)
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])  # fmt: skip
+
+
+def gt_axes(gt: dict) -> np.ndarray:
+    """Axes (columns) of a true object: from ``quat`` (x, y, z, w) when given, else from ``yaw``."""
+    if "quat" in gt:
+        return quat_xyzw_to_matrix(gt["quat"])
+    c, s = math.cos(float(gt.get("yaw", 0.0))), math.sin(float(gt.get("yaw", 0.0)))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
 
 
 def _gt_sdf(gt: dict, x: np.ndarray) -> np.ndarray:
@@ -39,14 +56,15 @@ def _gt_sdf(gt: dict, x: np.ndarray) -> np.ndarray:
     if gt["kind"] == "sphere":
         return sdf_sphere(xt, c, torch.tensor(float(gt["radius"]), dtype=torch.float64)).numpy()
     half = torch.as_tensor(np.asarray(gt["size"], dtype=float) / 2.0, dtype=torch.float64)
-    return sdf_box(xt, c, half, torch.tensor(float(gt.get("yaw", 0.0)), dtype=torch.float64)).numpy()
+    return sdf_box_rot(xt, c, half, torch.as_tensor(gt_axes(gt), dtype=torch.float64)).numpy()
 
 
 def _gt_surface_samples(gt: dict, n: int, table_z: float | None) -> np.ndarray:
     if gt["kind"] == "sphere":
         v, f = sphere_mesh(gt["center"], float(gt["radius"]), subdivisions=3)
     else:
-        v, f = box_mesh(gt["center"], np.asarray(gt["size"], dtype=float) / 2.0, float(gt.get("yaw", 0.0)))
+        v, f = box_mesh(np.zeros(3), np.asarray(gt["size"], dtype=float) / 2.0, 0.0)
+        v = v @ gt_axes(gt).T + np.asarray(gt["center"], dtype=float)
     pts = sample_mesh(v, f, n, seed=1)
     if table_z is not None:
         pts = pts[pts[:, 2] > table_z + 0.002]
@@ -93,13 +111,19 @@ def evaluate_object(obj: ObjectModel, ground_truth: list[dict]) -> dict:
             true = np.sort(np.asarray(gt["size"], dtype=float))
             out["size_error_mm"] = float(np.mean(np.abs(est - true)) * 1000)
             out["estimated_size_mm"] = [float(v * 1000) for v in shape.size]
-            if shape.kind == "box":
+            if shape.kind == "box" and shape.rotation is None and "quat" not in gt:
                 dyaw = (shape.yaw + obj.pose[2] - float(gt.get("yaw", 0.0)) + math.pi / 4) % (math.pi / 2) - math.pi / 4
                 out["yaw_error_deg"] = abs(math.degrees(dyaw))
+            elif shape.kind == "box":
+                # each true face axis against the nearest estimated one (a box is symmetric under axis swaps)
+                est_axes = obj.dir_to_env(shape.axes.T).T
+                cosines = np.abs(gt_axes(gt).T @ est_axes).max(axis=1)
+                out["axis_error_deg"] = float(np.degrees(np.arccos(np.clip(cosines, -1.0, 1.0))).mean())
     verts, faces, _ = obj.mesh()
     if len(faces):
         rec = sample_mesh(verts, faces, 6000, seed=2)
-        rec = rec[rec[:, 2] > table_z + 0.002]
+        if table_z is not None:
+            rec = rec[rec[:, 2] > table_z + 0.002]
         acc = float(np.mean(np.abs(_gt_sdf(gt, rec))) * 1000)
         comp = float(np.mean(nearest_distances(gt_pts, rec)) * 1000)
         out.update(surface_accuracy_mm=acc, surface_completeness_mm=comp, chamfer_mm=0.5 * (acc + comp))

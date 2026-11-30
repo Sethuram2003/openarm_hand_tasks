@@ -40,8 +40,11 @@ from .surface import marching_tetrahedra
 class MapConfig:
     """Map parameters (metres, radians)."""
 
-    table_z: float = -0.003
-    """Height of the support surface the objects stand on."""
+    table_z: float | None = -0.003
+    """Height of the support surface the objects stand on; None for an object held in the hand (no support, any
+    orientation, every side can be touched)."""
+    max_object_size: float = 0.15
+    """Largest plausible object extent [m]."""
     support_height: float = 0.0025
     """Contacts lower than ``table_z`` + this belong to the support surface, not to an object."""
     cluster_radius: float = 0.035
@@ -209,7 +212,8 @@ class ObjectModel:
         P, N = self.points, self.normals
         F = self._free_near()
         if len(P) >= self.cfg.min_contacts_shape:
-            self.shape = fit_shapes(P, N, F, table_z=self.cfg.table_z)
+            self.shape = fit_shapes(P, N, F, table_z=self.cfg.table_z, rest_on_table=self.cfg.table_z is not None,
+                                    max_object_size=self.cfg.max_object_size)  # fmt: skip
         if len(P) >= self.cfg.min_contacts_gpis:
             if self.cfg.use_shape_prior and self.shape is not None:
                 prior = self.shape.sdf
@@ -303,10 +307,12 @@ class ObjectModel:
         if self.shape is not None:
             v_s, _ = self.shape.mesh()
             lo, hi = np.minimum(lo, v_s.min(0) - 0.01), np.maximum(hi, v_s.max(0) + 0.01)
-        lo[2] = max(lo[2], self.cfg.table_z - 0.004)
+        if self.cfg.table_z is not None:
+            lo[2] = max(lo[2], self.cfg.table_z - 0.004)
         values, origin, spacing = self.gpis.grid(lo, hi, res)
-        z = origin[2] + spacing[2] * np.arange(values.shape[2])
-        values = np.maximum(values, (self.cfg.table_z - z)[None, None, :])  # the object stands on the table
+        if self.cfg.table_z is not None:  # the object stands on the table: close the mesh there
+            z = origin[2] + spacing[2] * np.arange(values.shape[2])
+            values = np.maximum(values, (self.cfg.table_z - z)[None, None, :])
         verts, faces = marching_tetrahedra(values, origin, spacing)
         std = np.zeros(len(verts))
         if len(verts):
@@ -362,22 +368,44 @@ class TactileMap:
         sensors = np.full(m, -1) if sensors is None else np.asarray(sensors).reshape(-1)
         gt = np.full(m, -1) if gt is None else np.asarray(gt).reshape(-1)
         ids = []
-        on_object = points[:, 2] > self.cfg.table_z + self.cfg.support_height
-        # group this batch by object first (motion is estimated once per object and batch)
+        if self.cfg.table_z is None:
+            on_object = np.ones(m, dtype=bool)
+        else:
+            on_object = points[:, 2] > self.cfg.table_z + self.cfg.support_height
+        # group this batch by object first (motion is estimated once per object and batch). Contacts that belong to
+        # no known object are clustered among themselves, so the fingertips of one touch start a single new object.
         batch: dict[int, list[int]] = {}
+        owner = np.full(m, -1)
+        unknown: list[int] = []
         for i in range(m):
             if not on_object[i]:
                 self.support.append(points[i])
-                ids.append(-1)
                 continue
             obj = self.nearest_object(points[i], self.cfg.cluster_radius)
             if obj is None:
-                obj = ObjectModel(len(self.objects), self.cfg, t)
-                near = self.free_env[np.linalg.norm(self.free_env - points[i], axis=1) < self.cfg.free_radius + 0.03]
-                obj.add_free(near)
-                self.objects.append(obj)
-            batch.setdefault(obj.id, []).append(i)
-            ids.append(obj.id)
+                unknown.append(i)
+            else:
+                owner[i] = obj.id
+        while unknown:
+            seed = unknown.pop(0)
+            group, frontier = [seed], [seed]
+            while frontier:
+                j = frontier.pop()
+                near = [k for k in unknown if np.linalg.norm(points[k] - points[j]) < self.cfg.cluster_radius]
+                for k in near:
+                    unknown.remove(k)
+                group += near
+                frontier += near
+            obj = ObjectModel(len(self.objects), self.cfg, t)
+            centre = points[group].mean(0)
+            near_free = self.free_env[np.linalg.norm(self.free_env - centre, axis=1) < self.cfg.free_radius + 0.03]
+            obj.add_free(near_free)
+            self.objects.append(obj)
+            owner[group] = obj.id
+        for i in range(m):
+            ids.append(int(owner[i]))
+            if owner[i] >= 0:
+                batch.setdefault(int(owner[i]), []).append(i)
         for oid, idx in batch.items():
             obj = self.objects[oid]
             if self.cfg.track_motion:
@@ -394,7 +422,8 @@ class TactileMap:
     def add_free(self, points: np.ndarray) -> None:
         """Fingertip positions that touched nothing (environment frame)."""
         points = np.asarray(points, dtype=float).reshape(-1, 3)
-        points = points[points[:, 2] > self.cfg.table_z]
+        if self.cfg.table_z is not None:
+            points = points[points[:, 2] > self.cfg.table_z]
         if len(points) == 0:
             return
         f = np.vstack([self.free_env, points])

@@ -15,6 +15,8 @@ OpenArm + Wuji hands. The pieces:
 * :mod:`.mapper`       - the incremental, object-centric map with object tracking (tactile SLAM).
 * :mod:`.explorer`     - the exploration skill: search, guarded touches, next-best-touch selection.
 * :mod:`.evaluation`   - comparison with the true objects (simulation only).
+* :mod:`.hand22`       - Wuji Hand 2.2 fingertip readings (per-point forces) and wrist IMU: simulate, decode, monitor.
+* :mod:`.live_view`    - the live 3D view of a map in its own window (Rerun, or matplotlib).
 
 """
 

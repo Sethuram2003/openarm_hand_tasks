@@ -10,6 +10,7 @@ import gymnasium as gym
 import openarm_hand_tasks.tasks  # noqa: F401
 
 TACTILE_CFG = "openarm_hand_tasks.tasks.tactile_mapping.config.robot.env_cfg"
+INHAND_CFG = "openarm_hand_tasks.tasks.tactile_inhand.config.robot.env_cfg"
 
 
 def test_task_registrations():
@@ -37,6 +38,24 @@ def test_task_registrations():
         "OpenarmHandTasks-TactileMapping-Free-Robot": {
             "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
             "env_cfg_entry_point": f"{TACTILE_CFG}:TactileMappingFreeEnvCfg",
+        },
+        "OpenarmHandTasks-TactileGrasp-Teacher": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": f"{INHAND_CFG}:TactileGraspEnvCfg",
+            "default_agent": "rsl_rl",
+        },
+        "OpenarmHandTasks-TactileGrasp-Teacher-Play": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": f"{INHAND_CFG}:TactileGraspEnvCfg_PLAY",
+            "default_agent": "rsl_rl",
+        },
+        "OpenarmHandTasks-TactileInHand-Cube-Robot": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": f"{INHAND_CFG}:TactileInHandEnvCfg",
+        },
+        "OpenarmHandTasks-TactileInHand-Ball-Robot": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": f"{INHAND_CFG}:TactileInHandBallEnvCfg",
         },
     }
 

@@ -23,6 +23,7 @@ tactile exploration with GPs), Suresh et al. 2021 (Tactile SLAM).
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,6 +33,21 @@ import torch
 
 PriorMean = Callable[[torch.Tensor], torch.Tensor]
 """Maps query points (Q, 3) to prior signed distances (Q,). Must be differentiable with torch autograd."""
+
+
+def outside_inference_mode(fn):
+    """Run ``fn`` in normal (autograd-capable) mode even when called inside ``torch.inference_mode()``.
+
+    Isaac Lab scripts step the simulator inside inference mode. Fits need autograd (shape fitting, surface normals)
+    and keep tensors that later calls use, which inference tensors would not allow.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with torch.inference_mode(False):
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 
 @dataclass
@@ -58,6 +74,7 @@ class GPISConfig:
     device: str = "cpu"
 
 
+@outside_inference_mode
 def sphere_prior(center: np.ndarray, radius: float, device: str = "cpu") -> PriorMean:
     """Prior mean: signed distance to a sphere."""
     c = torch.as_tensor(np.asarray(center, dtype=float), dtype=torch.float64, device=device)
@@ -94,6 +111,7 @@ class GPIS:
 
     # -- fitting ---------------------------------------------------------------------------------------------
 
+    @outside_inference_mode
     def fit(self, points: np.ndarray, normals: np.ndarray | None = None, free: np.ndarray | None = None) -> GPIS:
         """Condition the GP on contacts (M, 3), their outward normals (M, 3) and free-space points (F, 3)."""
         cfg = self.cfg
@@ -134,6 +152,7 @@ class GPIS:
 
     # -- prediction ------------------------------------------------------------------------------------------
 
+    @outside_inference_mode
     def predict(
         self, x: np.ndarray | torch.Tensor, var: bool = True, grad: bool = False, chunk: int = 4096
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
@@ -175,6 +194,7 @@ class GPIS:
 
     # -- queries used by the explorer -------------------------------------------------------------------------
 
+    @outside_inference_mode
     def cast_rays(
         self, origins: np.ndarray, dirs: np.ndarray, t_max: float, step: float = 0.0015
     ) -> dict[str, np.ndarray]:
@@ -211,6 +231,7 @@ class GPIS:
             "outside_start": outside_start,
         }
 
+    @outside_inference_mode
     def grid(self, lo: np.ndarray, hi: np.ndarray, resolution: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Mean on a regular grid: (values (nx, ny, nz), origin (3,), spacing (3,))."""
         lo, hi = np.asarray(lo, dtype=float), np.asarray(hi, dtype=float)
