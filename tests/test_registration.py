@@ -9,6 +9,8 @@ import gymnasium as gym
 
 import openarm_hand_tasks.tasks  # noqa: F401
 
+TACTILE_CFG = "openarm_hand_tasks.tasks.tactile_mapping.config.robot.env_cfg"
+
 
 def test_task_registrations():
     """The project tasks must expose valid environment and agent entry points."""
@@ -27,6 +29,14 @@ def test_task_registrations():
             "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
             "env_cfg_entry_point": "openarm_hand_tasks.tasks.arrange.config.robot.env_cfg:ArrangeTeacherEnvCfg_PLAY",
             "default_agent": "rsl_rl",
+        },
+        "OpenarmHandTasks-TactileMapping-Robot": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": f"{TACTILE_CFG}:TactileMappingEnvCfg",
+        },
+        "OpenarmHandTasks-TactileMapping-Free-Robot": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": f"{TACTILE_CFG}:TactileMappingFreeEnvCfg",
         },
     }
 
