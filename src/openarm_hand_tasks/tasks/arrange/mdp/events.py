@@ -140,7 +140,7 @@ def reset_arrangement(
     state.step[env_ids] = 0
     state.target_obj[env_ids] = order[:, 0]
     state.target_slot[env_ids] = assigned.gather(1, order[:, :1]).squeeze(1)
-    state.target_since[env_ids] = 0
+    state.target_since[env_ids] = env.common_step_counter
     state.placed[env_ids] = False
     state.reset_pos[env_ids] = poses[:, :, :3]
 
@@ -183,4 +183,4 @@ def advance_target(
     state.step[rows] = nxt
     state.target_obj[rows] = state.order[rows, nxt]
     state.target_slot[rows] = state.assigned_slot[rows, state.target_obj[rows]]
-    state.target_since[rows] = env.episode_length_buf[rows]
+    state.target_since[rows] = env.common_step_counter

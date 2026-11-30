@@ -64,7 +64,7 @@ class ArrangeState:
         self.step = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.target_obj = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.target_slot = torch.zeros(num_envs, dtype=torch.long, device=device)
-        self.target_since = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self.target_since = torch.zeros(num_envs, dtype=torch.long, device=device)  # env.common_step_counter then
         self.placed = torch.zeros(num_envs, self.num_forceps, dtype=torch.bool, device=device)
         self.reset_pos = torch.zeros(num_envs, self.num_forceps, 3, device=device)
 

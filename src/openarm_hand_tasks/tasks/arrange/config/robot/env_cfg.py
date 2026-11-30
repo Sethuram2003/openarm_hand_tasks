@@ -236,7 +236,7 @@ class ArrangeTeacherEnvCfg(ManagerBasedRLEnvCfg):
     """Teacher: place the four forceps one after another into the container."""
 
     sim: SimulationCfg = SimulationCfg()
-    scene: ArrangeSceneCfg = ArrangeSceneCfg(num_envs=1024, env_spacing=3.0)
+    scene: ArrangeSceneCfg = ArrangeSceneCfg(num_envs=512, env_spacing=3.0)  # SDF contacts: see the collision stack
     actions: ActionsCfg = ActionsCfg()
     observations: ObservationsCfg = ObservationsCfg()
     events: EventCfg = EventCfg()
@@ -256,11 +256,17 @@ class ArrangeTeacherEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.render_interval = self.decimation
         self.episode_length_s = 60.0  # four forceps, at most 15 s each
         # PhysX, as Isaac Lab's lift task sets it for many contacting objects, plus one GPU partition
-        # (Isaac Lab known issue for more than 32 envs with an articulation of over 64 links)
+        # (Isaac Lab known issue for more than 32 envs with an articulation of over 64 links).
+        # Collision stack: the SimReady forceps and container collide through SDF meshes (about 4000 triangles per
+        # forceps half, 36000 in the basket). Lying on the table they need about 1.7 MB per environment, measured
+        # (PhysX: "collisionStackSize buffer overflow ... Contacts have been dropped" at 1024 envs with the default
+        # 64 MB). Isaac Lab's Factory task, also SDF, budgets 2 MB per environment (2**28 for 128); 2**31 gives the
+        # default 512 environments 4 MB each, room for the hands and the placed forceps.
         self.sim.physics = PhysxCfg(
             bounce_threshold_velocity=0.01,
             gpu_max_rigid_patch_count=4 * 5 * 2**15,
             gpu_found_lost_pairs_capacity=2**26,
+            gpu_collision_stack_size=2**31,
             gpu_max_num_partitions=1,
         )
         self.sim.default_visualizer_cfg = VisualizerCfg(eye=(1.6, -1.3, 0.9), lookat=(0.3, 0.0, 0.05))

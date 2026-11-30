@@ -12,7 +12,7 @@ from . import agents
 ##
 
 # Train the teacher (four forceps, placed into the container one after another):
-#   uv run isaaclab train --rl_library rsl_rl --task OpenarmHandTasks-Arrange-Teacher --num_envs 1024
+#   uv run isaaclab train --rl_library rsl_rl --task OpenarmHandTasks-Arrange-Teacher --num_envs 512
 gym.register(
     id="OpenarmHandTasks-Arrange-Teacher",
     entry_point="isaaclab.envs:ManagerBasedRLEnv",

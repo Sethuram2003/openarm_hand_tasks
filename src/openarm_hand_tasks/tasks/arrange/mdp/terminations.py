@@ -32,7 +32,11 @@ def target_dropped(
 
 
 def target_timeout(env: ManagerBasedRLEnv, seconds: float) -> torch.Tensor:
-    """The current target has not been placed within ``seconds`` of becoming the target."""
+    """The current target has not been placed within ``seconds`` of becoming the target.
+
+    Timed with the environment's step counter, not the episode length: RSL-RL starts training with random episode
+    lengths (``init_at_random_ep_len``), which would make every first target look overdue.
+    """
     state = get_state(env)
-    elapsed = (env.episode_length_buf - state.target_since).float() * env.step_dt
+    elapsed = (env.common_step_counter - state.target_since).float() * env.step_dt
     return ~all_placed(env) & (elapsed > seconds)
